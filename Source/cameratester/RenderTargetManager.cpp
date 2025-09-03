@@ -5,6 +5,10 @@
 #if WITH_EDITOR
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "UObject/SavePackage.h"
+#include "Engine/Engine.h"
+#include "Editor.h"
+#include "FileHelpers.h"
+#include "ObjectTools.h"
 #endif
 
 ARenderTargetManager::ARenderTargetManager()
@@ -14,13 +18,33 @@ ARenderTargetManager::ARenderTargetManager()
     RenderTargetHeight = 512;
     bForceFrameUpdates = true;
     UpdateFrequency = 0.0f;
-    MaxDepthDistance = 10000.0f;
+    bEnableNDIOutput = true;
+    NDISourceBaseName = TEXT("UE_Camera");
+
+#if WITH_EDITOR
+    // 🔧 FIXED: Bind to editor end play event with correct signature
+    if (GEditor)
+    {
+        EndPlayDelegate = FEditorDelegates::EndPIE.AddUObject(this, &ARenderTargetManager::OnEditorEndPlay);
+    }
+#endif
+}
+
+ARenderTargetManager::~ARenderTargetManager()
+{
+#if WITH_EDITOR
+    if (EndPlayDelegate.IsValid() && GEditor)
+    {
+        FEditorDelegates::EndPIE.Remove(EndPlayDelegate);
+    }
+#endif
+    CleanupOnDestroy();
 }
 
 void ARenderTargetManager::BeginPlay()
 {
     Super::BeginPlay();
-
+    
     FTimerHandle InitTimer;
     if (GetWorld())
     {
@@ -33,58 +57,50 @@ void ARenderTargetManager::BeginPlay()
     }
 }
 
+void ARenderTargetManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+    StopNDIStreaming();
+    CleanupOnDestroy();
+    Super::EndPlay(EndPlayReason);
+}
+
 void ARenderTargetManager::DetectAndCreateRenderTargets()
 {
     UE_LOG(LogTemp, Warning, TEXT("=== RenderTargetManager: Starting dynamic detection ==="));
-
+    
     if (!IsValid(this) || !GetWorld() || !TargetActorClass)
     {
         UE_LOG(LogTemp, Error, TEXT("Invalid prerequisites for render target detection."));
         return;
     }
 
-    CreatedRenderTargets.Reset();
-
     TArray<AActor*> FoundActors = GetAllInstancesOfTargetActor();
+    UE_LOG(LogTemp, Warning, TEXT("Found %d camera actors"), FoundActors.Num());
+    
     for (int32 i = 0; i < FoundActors.Num(); i++)
     {
         AActor* Camera = FoundActors[i];
         if (!IsValid(Camera))
             continue;
 
-        UTextureRenderTarget2D* RT = CreateRenderTargetForActor(Camera, i + 1);
-        if (IsValid(RT))
+        TArray<USceneCaptureComponent2D*> SceneCaptures;
+        Camera->GetComponents<USceneCaptureComponent2D>(SceneCaptures);
+        
+        UE_LOG(LogTemp, Warning, TEXT("Camera %d (%s) has %d SceneCaptureComponent2D components"), 
+               i + 1, *Camera->GetName(), SceneCaptures.Num());
+        
+        for (USceneCaptureComponent2D* SceneCapture : SceneCaptures)
         {
-            CreatedRenderTargets.Add(RT);
-            USceneCaptureComponent2D* SceneCap = Camera->FindComponentByClass<USceneCaptureComponent2D>();
-            if (IsValid(SceneCap))
+            if (IsValid(SceneCapture))
             {
-                SceneCap->TextureTarget = RT;
-                SetupSceneCaptureComponent(SceneCap, ESceneCaptureSource::SCS_FinalColorLDR);
+                SynchronizeSceneCaptureTransform(SceneCapture, Camera);
+                SetupSceneCaptureComponent(SceneCapture, ESceneCaptureSource::SCS_FinalColorLDR);
             }
         }
     }
 
     ConfigureCaptureSettings();
-    UE_LOG(LogTemp, Warning, TEXT("=== Detection complete: %d render targets created/assigned ==="), CreatedRenderTargets.Num());
-}
-
-UTextureRenderTarget2D* ARenderTargetManager::CreateRenderTargetForActor(AActor* Actor, int32 Index, ETextureRenderTargetFormat Format)
-{
-    if (!IsValid(Actor) || !GetWorld())
-    {
-        UE_LOG(LogTemp, Error, TEXT("Invalid parameters for render target creation"));
-        return nullptr;
-    }
-
-    UTextureRenderTarget2D* NewRenderTarget = NewObject<UTextureRenderTarget2D>(this);
-    if (IsValid(NewRenderTarget))
-    {
-        NewRenderTarget->RenderTargetFormat = Format;
-        NewRenderTarget->InitAutoFormat(RenderTargetWidth, RenderTargetHeight);
-    }
-
-    return NewRenderTarget;
+    UE_LOG(LogTemp, Warning, TEXT("=== Detection and configuration complete ==="));
 }
 
 TArray<AActor*> ARenderTargetManager::GetAllInstancesOfTargetActor()
@@ -97,11 +113,6 @@ TArray<AActor*> ARenderTargetManager::GetAllInstancesOfTargetActor()
     return FoundActors;
 }
 
-TArray<UTextureRenderTarget2D*> ARenderTargetManager::GetAllRenderTargets()
-{
-    return CreatedRenderTargets;
-}
-
 void ARenderTargetManager::ForceUpdateAllRenderTargets()
 {
     TArray<AActor*> Cameras = GetAllInstancesOfTargetActor();
@@ -111,7 +122,7 @@ void ARenderTargetManager::ForceUpdateAllRenderTargets()
     {
         if (!IsValid(Camera))
             continue;
-            
+
         TArray<USceneCaptureComponent2D*> SceneCaptures;
         Camera->GetComponents<USceneCaptureComponent2D>(SceneCaptures);
         
@@ -119,6 +130,8 @@ void ARenderTargetManager::ForceUpdateAllRenderTargets()
         {
             if (IsValid(SceneCap) && IsValid(SceneCap->TextureTarget))
             {
+                SynchronizeSceneCaptureTransform(SceneCap, Camera);
+                
                 if (!SceneCap->bCaptureEveryFrame)
                 {
                     SceneCap->CaptureScene();
@@ -157,7 +170,7 @@ void ARenderTargetManager::ConfigureCaptureSettings()
     {
         if (!IsValid(Camera))
             continue;
-            
+
         TArray<USceneCaptureComponent2D*> SceneCaptures;
         Camera->GetComponents<USceneCaptureComponent2D>(SceneCaptures);
         
@@ -170,12 +183,14 @@ void ARenderTargetManager::ConfigureCaptureSettings()
                 SceneCap->SetActive(true);
                 SceneCap->MaxViewDistanceOverride = 100000.0f;
                 SceneCap->LODDistanceFactor = 1.0f;
+                
+                SynchronizeSceneCaptureTransform(SceneCap, Camera);
             }
         }
     }
     
     UE_LOG(LogTemp, Log, TEXT("Configured capture settings: CaptureEveryFrame=%s"), 
-        bForceFrameUpdates ? TEXT("True") : TEXT("False"));
+           bForceFrameUpdates ? TEXT("True") : TEXT("False"));
 }
 
 void ARenderTargetManager::UpdateRenderTargets()
@@ -187,7 +202,7 @@ void ARenderTargetManager::SetupSceneCaptureComponent(USceneCaptureComponent2D* 
 {
     if (!IsValid(SceneCapture))
         return;
-        
+
     SceneCapture->CaptureSource = CaptureSource;
     SceneCapture->bCaptureEveryFrame = bForceFrameUpdates;
     SceneCapture->bCaptureOnMovement = true;
@@ -196,20 +211,211 @@ void ARenderTargetManager::SetupSceneCaptureComponent(USceneCaptureComponent2D* 
     SceneCapture->LODDistanceFactor = 1.0f;
 }
 
+void ARenderTargetManager::SynchronizeSceneCaptureTransform(USceneCaptureComponent2D* SceneCapture, AActor* Camera)
+{
+    if (!IsValid(SceneCapture) || !IsValid(Camera))
+        return;
+    
+    SceneCapture->SetWorldLocationAndRotation(
+        Camera->GetActorLocation(), 
+        Camera->GetActorRotation()
+    );
+    
+    if (UCameraComponent* CameraComp = Camera->FindComponentByClass<UCameraComponent>())
+    {
+        SceneCapture->FOVAngle = CameraComp->FieldOfView;
+    }
+}
+
+void ARenderTargetManager::CreateNDIOutputsForAllBuffers()
+{
+#if WITH_EDITORONLY_DATA
+    UE_LOG(LogTemp, Warning, TEXT("Creating NDI outputs for all render target buffers..."));
+    
+    // Stop existing streams and clear arrays
+    StopNDIStreaming();
+    NDIOutputs.Empty();
+    NDIToRenderTargetMapping.Empty();
+
+    // Create NDI outputs for RGB buffers
+    for (int32 i = 0; i < RGBRenderTargets.Num(); i++)
+    {
+        FString StreamName = FString::Printf(TEXT("%s_RGB_%d"), *NDISourceBaseName, i + 1);
+        UMediaOutput* NDIOutput = CreateNDIOutputForRenderTarget(RGBRenderTargets[i], StreamName);
+        if (NDIOutput)
+        {
+            NDIOutputs.Add(NDIOutput);
+            NDIToRenderTargetMapping.Add(RGBRenderTargets[i]);
+        }
+    }
+
+    // Create NDI outputs for Depth buffers
+    for (int32 i = 0; i < DepthRenderTargets.Num(); i++)
+    {
+        FString StreamName = FString::Printf(TEXT("%s_Depth_%d"), *NDISourceBaseName, i + 1);
+        UMediaOutput* NDIOutput = CreateNDIOutputForRenderTarget(DepthRenderTargets[i], StreamName);
+        if (NDIOutput)
+        {
+            NDIOutputs.Add(NDIOutput);
+            NDIToRenderTargetMapping.Add(DepthRenderTargets[i]);
+        }
+    }
+
+    // Create NDI outputs for Normal buffers
+    for (int32 i = 0; i < NormalRenderTargets.Num(); i++)
+    {
+        FString StreamName = FString::Printf(TEXT("%s_Normal_%d"), *NDISourceBaseName, i + 1);
+        UMediaOutput* NDIOutput = CreateNDIOutputForRenderTarget(NormalRenderTargets[i], StreamName);
+        if (NDIOutput)
+        {
+            NDIOutputs.Add(NDIOutput);
+            NDIToRenderTargetMapping.Add(NormalRenderTargets[i]);
+        }
+    }
+
+    // Create NDI outputs for Segmentation buffers
+    for (int32 i = 0; i < SegmentationRenderTargets.Num(); i++)
+    {
+        FString StreamName = FString::Printf(TEXT("%s_Segmentation_%d"), *NDISourceBaseName, i + 1);
+        UMediaOutput* NDIOutput = CreateNDIOutputForRenderTarget(SegmentationRenderTargets[i], StreamName);
+        if (NDIOutput)
+        {
+            NDIOutputs.Add(NDIOutput);
+            NDIToRenderTargetMapping.Add(SegmentationRenderTargets[i]);
+        }
+    }
+
+    UE_LOG(LogTemp, Warning, TEXT("Created %d NDI output streams with unique render target mapping"), NDIOutputs.Num());
+#else
+    UE_LOG(LogTemp, Warning, TEXT("NDI output creation only available in editor builds"));
+#endif
+}
+
+void ARenderTargetManager::StartNDIStreaming()
+{
+#if WITH_EDITORONLY_DATA
+    UE_LOG(LogTemp, Warning, TEXT("Starting NDI streaming from render targets..."));
+    
+    // Stop existing captures first
+    StopNDIStreaming();
+    
+    int32 SuccessfulStreams = 0;
+    int32 FailedStreams = 0;
+    
+    for (int32 i = 0; i < NDIOutputs.Num(); i++)
+    {
+        UMediaOutput* Output = NDIOutputs[i];
+        if (!IsValid(Output) || !NDIToRenderTargetMapping.IsValidIndex(i))
+            continue;
+
+        UMediaCapture* Capture = Output->CreateMediaCapture();
+        if (IsValid(Capture))
+        {
+            NDICaptures.Add(Capture);
+            
+            UTextureRenderTarget2D* TargetRT = NDIToRenderTargetMapping[i];
+            
+            if (IsValid(TargetRT))
+            {
+                // 🚀 KEY FIX: Use CaptureTextureRenderTarget2D for specific render targets
+                FMediaCaptureOptions CaptureOptions;
+                bool bStarted = Capture->CaptureTextureRenderTarget2D(TargetRT, CaptureOptions);
+                
+                if (bStarted)
+                {
+                    SuccessfulStreams++;
+                    UE_LOG(LogTemp, Log, TEXT("✓ Started NDI stream %d from render target: %s"), 
+                           i + 1, *TargetRT->GetName());
+                }
+                else
+                {
+                    FailedStreams++;
+                    UE_LOG(LogTemp, Warning, TEXT("✗ Failed to start NDI stream %d from render target: %s"), 
+                           i + 1, *TargetRT->GetName());
+                }
+            }
+            else
+            {
+                FailedStreams++;
+                UE_LOG(LogTemp, Error, TEXT("✗ Invalid render target for NDI output %d"), i + 1);
+            }
+        }
+        else
+        {
+            FailedStreams++;
+            UE_LOG(LogTemp, Error, TEXT("✗ Failed to create media capture for NDI output %d"), i + 1);
+        }
+    }
+    
+    UE_LOG(LogTemp, Warning, TEXT("NDI Streaming Results: %d successful, %d failed"), SuccessfulStreams, FailedStreams);
+#endif
+}
+
+void ARenderTargetManager::StopNDIStreaming()
+{
+#if WITH_EDITORONLY_DATA
+    UE_LOG(LogTemp, Warning, TEXT("Stopping all NDI streams..."));
+    
+    for (UMediaCapture* Capture : NDICaptures)
+    {
+        if (IsValid(Capture))
+        {
+            Capture->StopCapture(false);
+            UE_LOG(LogTemp, Log, TEXT("Stopped NDI stream"));
+        }
+    }
+    
+    NDICaptures.Empty();
+    UE_LOG(LogTemp, Log, TEXT("All NDI streams stopped and cleared"));
+#endif
+}
+
+void ARenderTargetManager::CleanupNDIAssets()
+{
+#if WITH_EDITOR
+    UE_LOG(LogTemp, Warning, TEXT("Cleaning up NDI assets..."));
+    
+    // Stop streaming first
+    StopNDIStreaming();
+    
+    // Delete NDI assets from content browser
+    DeleteNDIAssets();
+    
+    // Clear arrays
+    NDIOutputs.Empty();
+    NDIToRenderTargetMapping.Empty();
+    
+    UE_LOG(LogTemp, Warning, TEXT("NDI assets cleanup complete"));
+#endif
+}
+
+void ARenderTargetManager::CleanupOnDestroy()
+{
+    StopPeriodicUpdates();
+    StopNDIStreaming();
+    
+#if WITH_EDITOR
+    // Clean up assets when stopping play in editor
+    CleanupNDIAssets();
+#endif
+}
+
 #if WITH_EDITOR
 void ARenderTargetManager::CreatePersistentCameraRenderTargets()
 {
+    UE_LOG(LogTemp, Warning, TEXT("=== Creating persistent camera render targets ==="));
+    
     FString OutputFolder = TEXT("/Game/RenderTargets");
     IFileManager::Get().MakeDirectory(*(FPaths::ProjectContentDir() + "RenderTargets"), true);
 
     // Clear existing arrays
     RGBRenderTargets.Empty();
     DepthRenderTargets.Empty();
-    MLDepthRenderTargets.Empty(); // NEW
     NormalRenderTargets.Empty();
+    SegmentationRenderTargets.Empty();
 
     TArray<AActor*> Cameras = GetAllInstancesOfTargetActor();
-
+    
     for (int32 i = 0; i < Cameras.Num(); ++i)
     {
         AActor* Camera = Cameras[i];
@@ -218,92 +424,123 @@ void ARenderTargetManager::CreatePersistentCameraRenderTargets()
 
         TArray<USceneCaptureComponent2D*> SceneCaptures;
         Camera->GetComponents<USceneCaptureComponent2D>(SceneCaptures);
+        UE_LOG(LogTemp, Warning, TEXT("Camera %d has %d SceneCaptureComponent2D components"), i + 1, SceneCaptures.Num());
 
-        // RGB Buffer
-        if (bCreateRGBBuffer && SceneCaptures.Num() > 0)
-        {
-            UTextureRenderTarget2D* RGBRT = CreateRenderTargetAsset(
-                FString::Printf(TEXT("RT_RGB_Camera_%d"), i + 1),
-                RTF_RGBA8
-            );
-            SceneCaptures[0]->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
-            SceneCaptures[0]->TextureTarget = RGBRT;
-            SetupSceneCaptureComponent(SceneCaptures[0], ESceneCaptureSource::SCS_FinalColorLDR);
-            RGBRenderTargets.Add(RGBRT);
-            UE_LOG(LogTemp, Log, TEXT("✓ Created RGB render target for camera %d"), i + 1);
-        }
+        AssignRenderTargetsToSpecificComponents(Camera, i);
+    }
 
-        // Raw Depth Buffer
-        if (bCreateDepthBuffer && SceneCaptures.Num() > 1)
-        {
-            UTextureRenderTarget2D* DepthRT = CreateRenderTargetAsset(
-                FString::Printf(TEXT("RT_Depth_Camera_%d"), i + 1),
-                RTF_R32f
-            );
-            SceneCaptures[1]->CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
-            SceneCaptures[1]->TextureTarget = DepthRT;
-            SetupSceneCaptureComponent(SceneCaptures[1], ESceneCaptureSource::SCS_SceneDepth);
-            DepthRenderTargets.Add(DepthRT);
-            UE_LOG(LogTemp, Log, TEXT("✓ Created Raw Depth render target for camera %d (red debug view)"), i + 1);
-        }
-
-        // NEW: ML Depth Buffer (Normalized for Machine Learning)
-        if (bCreateMLDepthBuffer)
-        {
-            CreateMLDepthCaptureForCamera(Camera, i);
-        }
-
-        // Normal Buffer
-        if (bCreateNormalBuffer && SceneCaptures.Num() > 2)
-        {
-            UTextureRenderTarget2D* NormalRT = CreateRenderTargetAsset(
-                FString::Printf(TEXT("RT_Normal_Camera_%d"), i + 1),
-                RTF_RGBA8
-            );
-            SceneCaptures[2]->CaptureSource = ESceneCaptureSource::SCS_Normal;
-            SceneCaptures[2]->TextureTarget = NormalRT;
-            SetupSceneCaptureComponent(SceneCaptures[2], ESceneCaptureSource::SCS_Normal);
-            NormalRenderTargets.Add(NormalRT);
-            UE_LOG(LogTemp, Log, TEXT("✓ Created Normal render target for camera %d"), i + 1);
-        }
+    // Create NDI outputs if enabled
+    if (bEnableNDIOutput)
+    {
+        CreateNDIOutputsForAllBuffers();
     }
 
     ConfigureAllSceneCaptureSettings();
-
+    
     UE_LOG(LogTemp, Warning, TEXT("=== ML Render Target Creation Complete ==="));
-    UE_LOG(LogTemp, Warning, TEXT("Created %d RGB, %d Raw Depth, %d ML Depth, %d Normal render targets"), 
-        RGBRenderTargets.Num(), DepthRenderTargets.Num(), MLDepthRenderTargets.Num(), NormalRenderTargets.Num());
+    UE_LOG(LogTemp, Warning, TEXT("Created %d RGB, %d Depth, %d Normal, %d Segmentation render targets"),
+           RGBRenderTargets.Num(), DepthRenderTargets.Num(), NormalRenderTargets.Num(), SegmentationRenderTargets.Num());
 }
 
-void ARenderTargetManager::CreateMLDepthCaptureForCamera(AActor* Camera, int32 CameraIndex)
+void ARenderTargetManager::AssignRenderTargetsToSpecificComponents(AActor* Camera, int32 CameraIndex)
 {
-    // Create ML-ready normalized depth render target
-    UTextureRenderTarget2D* MLDepthRT = CreateRenderTargetAsset(
-        FString::Printf(TEXT("RT_DepthML_Camera_%d"), CameraIndex + 1),
-        RTF_R8  // 8-bit grayscale for ML
-    );
+    TArray<USceneCaptureComponent2D*> AllCaptures;
+    Camera->GetComponents<USceneCaptureComponent2D>(AllCaptures);
 
-    // Create additional Scene Capture Component for normalized depth
-    USceneCaptureComponent2D* MLDepthCapture = NewObject<USceneCaptureComponent2D>(Camera);
-    MLDepthCapture->AttachToComponent(Camera->GetRootComponent(), 
-        FAttachmentTransformRules::KeepRelativeTransform);
+    // Find components by name
+    USceneCaptureComponent2D* RGBComponent = FindSceneCaptureByName(AllCaptures, TEXT("RGB"));
+    USceneCaptureComponent2D* DepthComponent = FindSceneCaptureByName(AllCaptures, TEXT("Depth"));
+    USceneCaptureComponent2D* NormalComponent = FindSceneCaptureByName(AllCaptures, TEXT("Normal"));
+    USceneCaptureComponent2D* SegmentationComponent = FindSceneCaptureByName(AllCaptures, TEXT("Segmentation"));
 
-    // Configure ML depth capture
-    MLDepthCapture->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
-    MLDepthCapture->TextureTarget = MLDepthRT;
-    
-    // TODO: Apply depth normalization post-process material here
-    // This would contain a material that samples SceneDepth, divides by MaxDepthDistance, 
-    // and outputs as grayscale
-    
-    SetupSceneCaptureComponent(MLDepthCapture, ESceneCaptureSource::SCS_FinalColorLDR);
-    
-    // Register the new component
-    Camera->AddInstanceComponent(MLDepthCapture);
-    MLDepthCapture->RegisterComponent();
+    // Fallback to array index if names don't match exactly
+    if (AllCaptures.Num() >= 4)
+    {
+        if (!RGBComponent) RGBComponent = AllCaptures[0];
+        if (!DepthComponent) DepthComponent = AllCaptures[1];
+        if (!NormalComponent) NormalComponent = AllCaptures[2];
+        if (!SegmentationComponent) SegmentationComponent = AllCaptures[3];
+    }
 
-    MLDepthRenderTargets.Add(MLDepthRT);
-    UE_LOG(LogTemp, Log, TEXT("✓ Created ML Depth render target for camera %d (grayscale, ML-ready)"), CameraIndex + 1);
+    // Create and assign RGB render target
+    if (bCreateRGBBuffer && RGBComponent)
+    {
+        UTextureRenderTarget2D* RGBRT = CreateRenderTargetAsset(
+            FString::Printf(TEXT("RT_RGB_Camera_%d"), CameraIndex + 1),
+            RTF_RGBA8
+        );
+        
+        RGBComponent->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+        RGBComponent->TextureTarget = RGBRT;
+        SynchronizeSceneCaptureTransform(RGBComponent, Camera);
+        SetupSceneCaptureComponent(RGBComponent, ESceneCaptureSource::SCS_FinalColorLDR);
+        RGBRenderTargets.Add(RGBRT);
+        
+        UE_LOG(LogTemp, Log, TEXT("✓ Assigned RGB render target to %s"), *RGBComponent->GetName());
+    }
+
+    // Create and assign Depth render target
+    if (bCreateDepthBuffer && DepthComponent)
+    {
+        UTextureRenderTarget2D* DepthRT = CreateRenderTargetAsset(
+            FString::Printf(TEXT("RT_Depth_Camera_%d"), CameraIndex + 1),
+            RTF_R32f
+        );
+        
+        DepthComponent->CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
+        DepthComponent->TextureTarget = DepthRT;
+        SynchronizeSceneCaptureTransform(DepthComponent, Camera);
+        SetupSceneCaptureComponent(DepthComponent, ESceneCaptureSource::SCS_SceneDepth);
+        DepthRenderTargets.Add(DepthRT);
+        
+        UE_LOG(LogTemp, Log, TEXT("✓ Assigned Depth render target to %s"), *DepthComponent->GetName());
+    }
+
+    // Create and assign Normal render target
+    if (bCreateNormalBuffer && NormalComponent)
+    {
+        UTextureRenderTarget2D* NormalRT = CreateRenderTargetAsset(
+            FString::Printf(TEXT("RT_Normal_Camera_%d"), CameraIndex + 1),
+            RTF_RGBA8
+        );
+        
+        NormalComponent->CaptureSource = ESceneCaptureSource::SCS_Normal;
+        NormalComponent->TextureTarget = NormalRT;
+        SynchronizeSceneCaptureTransform(NormalComponent, Camera);
+        SetupSceneCaptureComponent(NormalComponent, ESceneCaptureSource::SCS_Normal);
+        NormalRenderTargets.Add(NormalRT);
+        
+        UE_LOG(LogTemp, Log, TEXT("✓ Assigned Normal render target to %s"), *NormalComponent->GetName());
+    }
+
+    // Create and assign Segmentation render target
+    if (bCreateSegmentationBuffer && SegmentationComponent)
+    {
+        UTextureRenderTarget2D* SegmentationRT = CreateRenderTargetAsset(
+            FString::Printf(TEXT("RT_Segmentation_Camera_%d"), CameraIndex + 1),
+            RTF_RGBA8
+        );
+        
+        SegmentationComponent->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+        SegmentationComponent->TextureTarget = SegmentationRT;
+        SynchronizeSceneCaptureTransform(SegmentationComponent, Camera);
+        SetupSceneCaptureComponent(SegmentationComponent, ESceneCaptureSource::SCS_FinalColorLDR);
+        SegmentationRenderTargets.Add(SegmentationRT);
+        
+        UE_LOG(LogTemp, Log, TEXT("✓ Assigned Segmentation render target to %s"), *SegmentationComponent->GetName());
+    }
+}
+
+USceneCaptureComponent2D* ARenderTargetManager::FindSceneCaptureByName(const TArray<USceneCaptureComponent2D*>& Components, const FString& SearchTerm)
+{
+    for (USceneCaptureComponent2D* Component : Components)
+    {
+        if (Component && Component->GetName().Contains(SearchTerm))
+        {
+            return Component;
+        }
+    }
+    return nullptr;
 }
 
 void ARenderTargetManager::ConfigureAllSceneCaptureSettings()
@@ -311,9 +548,23 @@ void ARenderTargetManager::ConfigureAllSceneCaptureSettings()
     ConfigureCaptureSettings();
     
     FTimerHandle ForceUpdateTimer;
-    GetWorld()->GetTimerManager().SetTimer(ForceUpdateTimer, this, &ARenderTargetManager::ForceUpdateAllRenderTargets, 1.0f, false);
-    
+    if (GetWorld())
+    {
+        GetWorld()->GetTimerManager().SetTimer(ForceUpdateTimer, this, &ARenderTargetManager::ForceUpdateAllRenderTargets, 1.0f, false);
+    }
+
     UE_LOG(LogTemp, Log, TEXT("Configured all Scene Capture settings for live updates"));
+}
+
+void ARenderTargetManager::CreateAndStartNDI()
+{
+    CreateNDIOutputsForAllBuffers();
+    StartNDIStreaming();
+}
+
+void ARenderTargetManager::StopAndCleanupNDI()
+{
+    CleanupNDIAssets();
 }
 
 UTextureRenderTarget2D* ARenderTargetManager::CreateRenderTargetAsset(const FString& AssetName, ETextureRenderTargetFormat Format)
@@ -325,6 +576,7 @@ UTextureRenderTarget2D* ARenderTargetManager::CreateRenderTargetAsset(const FStr
     UTextureRenderTarget2D* RT = NewObject<UTextureRenderTarget2D>(
         Package, *AssetName, RF_Public | RF_Standalone
     );
+    
     RT->RenderTargetFormat = Format;
     RT->InitAutoFormat(RenderTargetWidth, RenderTargetHeight);
     RT->UpdateResourceImmediate(true);
@@ -340,4 +592,110 @@ UTextureRenderTarget2D* ARenderTargetManager::CreateRenderTargetAsset(const FStr
 
     return RT;
 }
+
+UMediaOutput* ARenderTargetManager::CreateNDIOutputForRenderTarget(UTextureRenderTarget2D* RenderTarget, const FString& StreamName)
+{
+    if (!IsValid(RenderTarget))
+        return nullptr;
+
+    // Create unique package name with timestamp to avoid conflicts
+    int32 UniqueID = FMath::Rand();
+    FString PackageName = FString::Printf(TEXT("/Game/NDI/NDI_%s_%d"), *StreamName, UniqueID);
+    UPackage* Package = CreatePackage(*PackageName);
+
+    // 🔧 FIXED: Correct StaticLoadClass template parameters for UE5
+   UClass* NDIOutputClass = StaticLoadClass(UMediaOutput::StaticClass(), nullptr, TEXT("/Script/NdiMedia.NdiMediaOutput"));
+   if (!NDIOutputClass)
+   {
+       // Alternative class names
+       NDIOutputClass = StaticLoadClass(UMediaOutput::StaticClass(), nullptr, TEXT("/Script/NdiMedia.NDIIOMediaOutput"));
+       if (!NDIOutputClass)
+       {
+           UE_LOG(LogTemp, Warning, TEXT("NDI Media Output class not found. Make sure NDI plugin is properly installed and enabled."));
+           return nullptr;
+       }
+   }
+
+    FString UniqueAssetName = FString::Printf(TEXT("NDI_%s_%d"), *StreamName, UniqueID);
+    UMediaOutput* NDIOutput = NewObject<UMediaOutput>(Package, NDIOutputClass, *UniqueAssetName, RF_Public | RF_Standalone);
+    
+    if (NDIOutput)
+    {
+        // Try to set NDI source name using UE5 reflection system
+        if (FProperty* SourceNameProperty = NDIOutputClass->FindPropertyByName(TEXT("SourceName")))
+        {
+            if (FStrProperty* StringProperty = CastField<FStrProperty>(SourceNameProperty))
+            {
+                StringProperty->SetPropertyValue_InContainer(NDIOutput, StreamName);
+                UE_LOG(LogTemp, Log, TEXT("Set NDI SourceName to: %s"), *StreamName);
+            }
+        }
+        else if (FProperty* StreamNameProperty = NDIOutputClass->FindPropertyByName(TEXT("StreamName")))
+        {
+            if (FStrProperty* StringProperty = CastField<FStrProperty>(StreamNameProperty))
+            {
+                StringProperty->SetPropertyValue_InContainer(NDIOutput, StreamName);
+                UE_LOG(LogTemp, Log, TEXT("Set NDI StreamName to: %s"), *StreamName);
+            }
+        }
+        else
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Could not find SourceName or StreamName property. Using default NDI stream name."));
+        }
+
+        FAssetRegistryModule::AssetCreated(NDIOutput);
+        Package->MarkPackageDirty();
+
+        // Save the asset
+        FString PackageFileName = FPackageName::LongPackageNameToFilename(PackageName, FPackageName::GetAssetPackageExtension());
+        FSavePackageArgs SaveArgs;
+        SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+        SaveArgs.SaveFlags = SAVE_None;
+        UPackage::SavePackage(Package, NDIOutput, *PackageFileName, SaveArgs);
+
+        UE_LOG(LogTemp, Log, TEXT("✓ Created NDI output for stream: %s (Asset: %s)"), *StreamName, *UniqueAssetName);
+    }
+
+    return NDIOutput;
+}
+
+void ARenderTargetManager::DeleteAssetsByPath(const FString& AssetFolderPath)  // 🔧 FIXED: Renamed parameter
+{
+    IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+    
+    TArray<FAssetData> AssetsInFolder;
+    AssetRegistry.GetAssetsByPath(*AssetFolderPath, AssetsInFolder, true);
+    
+    TArray<UObject*> AssetsToDelete;
+    for (const FAssetData& AssetData : AssetsInFolder)
+    {
+        if (UObject* Asset = AssetData.GetAsset())
+        {
+            AssetsToDelete.Add(Asset);
+        }
+    }
+    
+    if (AssetsToDelete.Num() > 0)
+    {
+        ObjectTools::DeleteObjects(AssetsToDelete, false);
+        UE_LOG(LogTemp, Log, TEXT("Deleted %d assets from %s"), AssetsToDelete.Num(), *AssetFolderPath);
+    }
+}
+
+void ARenderTargetManager::DeleteNDIAssets()
+{
+    DeleteAssetsByPath(TEXT("/Game/NDI"));
+}
+
+void ARenderTargetManager::DeleteRenderTargetAssets()
+{
+    DeleteAssetsByPath(TEXT("/Game/RenderTargets"));
+}
+
+void ARenderTargetManager::OnEditorEndPlay(bool bIsSimulating)  // 🔧 FIXED: Added bool parameter
+{
+    UE_LOG(LogTemp, Warning, TEXT("Editor play stopped - cleaning up NDI assets"));
+    CleanupNDIAssets();
+}
+
 #endif

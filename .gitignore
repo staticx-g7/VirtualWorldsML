@@ -73,3 +73,7 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+
+#Exclude generated folders
+Content/RenderTargets/*.uasset
+Content/NDI/*.uasset
